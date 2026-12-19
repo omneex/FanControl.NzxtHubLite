@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/FanControl.NzxtHubLite/FanControl.NzxtHubLite.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/FanControl.NzxtHubLite.Tests/FanControl.NzxtHubLite.Tests.csproj" />
+  </Folder>
+</Solution>
