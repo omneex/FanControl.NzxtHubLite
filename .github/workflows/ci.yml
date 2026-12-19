@@ -34,3 +34,94 @@ jobs:
       - run: dotnet test -c Release --no-build
       - run: python scripts/package.py
       - run: python -m unittest discover -s scripts -p test_*.py
+
+      - name: Verify release tag
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted && matrix.os == 'windows-2025'
+        id: release
+        shell: pwsh
+        run: |
+          $version = ([xml](Get-Content Directory.Build.props -Raw)).Project.PropertyGroup.Version
+          if ($version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$' -or $env:GITHUB_REF_NAME -cne "v$version") {
+            throw "Release tag must exactly match Directory.Build.props Version (v$version)."
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Upload release assets
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted && matrix.os == 'windows-2025'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          if-no-files-found: error
+          path: |
+            dist/FanControl.NzxtHubLite-${{ steps.release.outputs.version }}.zip
+            dist/FanControl.NzxtHubLite-${{ steps.release.outputs.version }}.zip.sha256
+            dist/FanControl.NzxtHubLite-${{ steps.release.outputs.version }}-source.zip
+            dist/FanControl.NzxtHubLite-${{ steps.release.outputs.version }}-source.zip.sha256
+
+  publish:
+    name: Publish GitHub release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.ref }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: release-assets
+
+      - name: Verify release assets
+        working-directory: release-assets
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          install="FanControl.NzxtHubLite-$version.zip"
+          source="FanControl.NzxtHubLite-$version-source.zip"
+          shopt -s dotglob nullglob
+          files=(*)
+          if [[ ${#files[@]} -ne 4 ]]; then
+            echo 'Expected exactly two ZIPs and their two SHA-256 files.' >&2
+            exit 1
+          fi
+          for file in "$install" "$source"; do
+            if [[ ! -f "$file" || ! -f "$file.sha256" ]]; then
+              echo "Missing release asset or checksum: $file" >&2
+              exit 1
+            fi
+            cmp -- "$file.sha256" <(sha256sum -- "$file")
+          done
+
+      - name: Create release
+        working-directory: release-assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          install="FanControl.NzxtHubLite-$version.zip"
+          source="FanControl.NzxtHubLite-$version-source.zip"
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists." >&2
+            exit 1
+          fi
+
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          Download [$install](https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$install), extract it, and in Fan Control use **Settings → Install plugin** to select **FanControl.NzxtHubLite.dll**. Restart Fan Control.
+
+          This plugin provides RPM readings and duty controls for the NZXT Control Hub Lite. Use it for case fans only. Keep NZXT CAM closed and SignalRGB Cooling disabled. Physical fan-slot mapping and coexistence with SignalRGB still require hardware verification.
+
+          The plugin waits for late fan groups during discovery, checks for duty confirmation after reset and targets full duty after heartbeat loss until Fan Control supplies a fresh setting.
+
+          See the [installation and first-test guide](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md) before assigning curves.
+          EOF
+
+          release_flags=()
+          if [[ "${version%%+*}" == *-* ]]; then
+            release_flags+=(--prerelease --latest=false)
+          fi
+          gh release create "$GITHUB_REF_NAME" "$install" "$install.sha256" "$source" "$source.sha256" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "FanControl.NzxtHubLite $version" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" "${release_flags[@]}"

@@ -7,7 +7,7 @@ Fan speeds and RPM for the NZXT Control Hub Lite in the H6 RGB+. Designed for x6
 ## Install
 
 1. Save your Fan Control configuration. Exit CAM from the system tray and turn off its automatic startup for the test. Close any other software that sets speeds on this hub. In SignalRGB, leave lighting enabled and disable its fan control or Cooling feature if enabled. If SignalRGB currently manages other essential cooling, arrange separate control for those devices before disabling Cooling.
-2. Extract the plugin ZIP. In Fan Control, open **Settings → Install plugin** and choose **FanControl.NzxtHubLite.dll**. Restart Fan Control. If Windows blocks the DLL, check its source and use **Properties → Unblock → Apply** if available.
+2. Download the install ZIP (`FanControl.NzxtHubLite-<version>.zip`) from [GitHub Releases](https://github.com/omneex/FanControl.NzxtHubLite/releases), including prereleases. Extract it. In Fan Control, open **Settings → Install plugin** and choose **FanControl.NzxtHubLite.dll**. Restart Fan Control. If Windows blocks the DLL, check its source and use **Properties → Unblock → Apply** if available.
 3. Look for **NZXT Hub Lite Fan** controls with paired RPM readings. With stock wiring, expect three groups. The front-right F360, bottom F360 and rear F120 each use one speed setting. Slot numbers may skip. Identify the groups by testing one at a time.
 
 ## First test
@@ -47,3 +47,14 @@ python3 -m unittest discover -s scripts -p 'test_*.py'
 ```
 
 The packages and their SHA-256 checksums are written to `dist/`. Package checks cover the expected contents, checksums and repeatability under the same build environment. GitHub Actions uses Python 3.12 and runs the build, simulated-device tests and packaging checks on Windows and Linux.
+
+## Publish a release
+
+Commit the intended version in `Directory.Build.props`, update this README to match and push the tested commit to the repository. Create an annotated tag matching the version exactly, with a `v` prefix, and push the tag. The following commands publish version `0.2.0-beta.2`.
+
+```sh
+git tag -a v0.2.0-beta.2 -m "Release 0.2.0-beta.2"
+git push origin v0.2.0-beta.2
+```
+
+The version tag push triggers CI. After both Windows and Linux builds, tests and package checks pass, the workflow publishes the Windows-built install and source ZIPs with their SHA-256 files. Versions with prerelease suffixes appear as prereleases. Branch pushes, pull requests and tags without a `v` prefix run CI without publishing.
