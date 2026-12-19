@@ -11,14 +11,18 @@ public sealed class WorkerTests
         internal readonly BlockingCollection<byte[]> Reads = new();
         internal volatile bool Disposed;
         internal volatile bool FailReads;
+        internal int ReadCalls;
+        private Action? beforeNextReport;
         public int InputReportLength { get; init; } = 64;
 
         public int Read(byte[] buffer)
         {
+            Interlocked.Increment(ref ReadCalls);
             if (FailReads) throw new IOException("Disconnected test hub");
             if (buffer.Length != InputReportLength)
                 throw new IOException($"Read buffer is {buffer.Length} bytes; HID descriptor requires {InputReportLength}.");
             if (!Reads.TryTake(out var bytes, 20)) return 0;
+            Interlocked.Exchange(ref beforeNextReport, null)?.Invoke();
             bytes.CopyTo(buffer, 0);
             return bytes.Length;
         }
@@ -30,6 +34,19 @@ public sealed class WorkerTests
         }
 
         public void Dispose() => Disposed = true;
+
+        internal void Feed(byte[] report, Action? beforeRead = null)
+        {
+            Interlocked.Exchange(ref beforeNextReport, beforeRead);
+            Reads.Add(report);
+        }
+
+        internal void FeedAndWait(byte[] report, Action? beforeRead = null)
+        {
+            var calls = Volatile.Read(ref ReadCalls);
+            Feed(report, beforeRead);
+            Assert.True(SpinWait.SpinUntil(() => Reads.Count == 0 && Volatile.Read(ref ReadCalls) >= calls + 2, 1000));
+        }
     }
 
     [Theory]
@@ -210,6 +227,146 @@ public sealed class WorkerTests
         }
         finally { worker.RequestStop(); worker.Join(); }
         Assert.DoesNotContain(transport.Writes, r => r[0] == 0x62);
+    }
+
+    [Fact]
+    public void SustainedEmptyReportsReconnectButTransientEmptyReportsDoNot()
+    {
+        var first = new FakeTransport();
+        var second = new FakeTransport();
+        var active = ProtocolTests.Status();
+        var empty = ProtocolTests.Status();
+        Array.Clear(empty, 16, 5);
+        long ticks = 0;
+        var opens = 0;
+        var logs = new ConcurrentQueue<string>();
+        var worker = new HubWorker("empty recovery", ProtocolTests.Model,
+            () => Interlocked.Increment(ref opens) == 1 ? first : second,
+            () => TimeSpan.FromTicks(Interlocked.Read(ref ticks)), logs.Enqueue);
+        first.Reads.Add(active);
+        second.Reads.Add(empty);
+        worker.State.Set(0, 25);
+        worker.Start();
+        try
+        {
+            Assert.True(SpinWait.SpinUntil(() => first.Writes.Any(r => r[0] == 0x62 && r[3] == 25), 1000));
+            void Feed(int seconds, byte[] report)
+            {
+                var now = TimeSpan.FromSeconds(seconds);
+                worker.State.Heartbeat(now);
+                first.FeedAndWait(report, () => Interlocked.Exchange(ref ticks, now.Ticks));
+            }
+
+            Feed(1, empty);
+            Feed(2, empty);
+            Feed(3, active);
+            Assert.False(first.Disposed);
+            Assert.Equal(1, Volatile.Read(ref opens));
+            Feed(4, empty);
+            Feed(5, empty);
+            Feed(6, empty);
+            Assert.False(first.Disposed);
+            var writesBeforeReconnect = first.Writes.Count;
+            worker.State.Heartbeat(TimeSpan.FromSeconds(7));
+            first.Feed(empty, () => Interlocked.Exchange(ref ticks, TimeSpan.FromSeconds(7).Ticks));
+            Assert.True(SpinWait.SpinUntil(() => first.Disposed, 1000));
+            Assert.Equal(writesBeforeReconnect, first.Writes.Count);
+            Assert.Contains(logs, line => line.Contains("all slots empty for 3 seconds"));
+            Assert.Equal(1, Volatile.Read(ref opens));
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref second.ReadCalls) >= 2, 7000));
+            Assert.DoesNotContain(logs, line => line.Contains("connection recovered"));
+            Assert.Empty(second.Writes);
+            second.Reads.Add(active);
+            Assert.True(SpinWait.SpinUntil(() => second.Writes.Any(r => r[0] == 0x62 && r[3] == 25), 7000));
+            Assert.Equal(2, Volatile.Read(ref opens));
+            Assert.Equal(0x62, second.Writes.First()[0]);
+            Assert.Single(logs, line => line.Contains("connection recovered"));
+        }
+        finally { worker.RequestStop(); worker.Join(); }
+        Assert.All(first.Writes, r => Assert.Equal(0x62, r[0]));
+    }
+
+    [Fact]
+    public void StaleTelemetrySendsOneFallbackWriteBeforeClosingTransport()
+    {
+        var transport = new FakeTransport();
+        transport.Reads.Add(ProtocolTests.Status());
+        long ticks = 0;
+        var worker = new HubWorker("stale", ProtocolTests.Model, () => transport,
+            () => TimeSpan.FromTicks(Interlocked.Read(ref ticks)), _ => { });
+        worker.State.Set(0, 25);
+        worker.Start();
+        try
+        {
+            Assert.True(SpinWait.SpinUntil(() => transport.Writes.Any(r => r[0] == 0x62 && r[3] == 25), 1000));
+            Interlocked.Exchange(ref ticks, HubState.StaleAfter.Ticks);
+            Assert.True(SpinWait.SpinUntil(() => transport.Disposed, 1000));
+        }
+        finally { worker.RequestStop(); worker.Join(); }
+        Assert.Equal(new byte[] { 25, 100 }, transport.Writes.Select(r => r[3]));
+    }
+
+    [Fact]
+    public void UnconfirmedResetRetriesThenWarnsAndAttemptsFallbackOnShutdown()
+    {
+        var transport = new FakeTransport();
+        var report = ProtocolTests.Status();
+        transport.Reads.Add(report);
+        long ticks = 0;
+        var logs = new ConcurrentQueue<string>();
+        var worker = new HubWorker("reset", ProtocolTests.Model, () => transport,
+            () => TimeSpan.FromTicks(Interlocked.Read(ref ticks)), logs.Enqueue);
+        worker.State.Set(0, 25);
+        worker.Start();
+        try
+        {
+            Assert.True(SpinWait.SpinUntil(() => transport.Writes.Any(r => r[3] == 25), 1000));
+            worker.State.Reset(0);
+            Assert.True(SpinWait.SpinUntil(() => transport.Writes.Any(r => r[3] == 100), 1000));
+            for (var seconds = 1; seconds <= 5; seconds++)
+            {
+                var now = TimeSpan.FromSeconds(seconds);
+                worker.State.Heartbeat(now);
+                transport.FeedAndWait(report, () => Interlocked.Exchange(ref ticks, now.Ticks));
+            }
+            Assert.Equal(new byte[] { 25, 100, 100, 100 }, transport.Writes.Select(r => r[3]));
+            Assert.Single(logs, line => line.Contains("100%") && line.Contains("confirm"));
+        }
+        finally { worker.RequestStop(); worker.Join(); }
+        Assert.Equal(new byte[] { 25, 100, 100, 100, 100 }, transport.Writes.Select(r => r[3]));
+    }
+
+    [Fact]
+    public void HeartbeatRecoveryRequiresAFreshTargetAfterTimeout()
+    {
+        var transport = new FakeTransport();
+        transport.Reads.Add(ProtocolTests.Status());
+        long ticks = 0;
+        var worker = new HubWorker("heartbeat", ProtocolTests.Model, () => transport,
+            () => TimeSpan.FromTicks(Interlocked.Read(ref ticks)), _ => { });
+        worker.State.Set(0, 25);
+        worker.Start();
+        try
+        {
+            Assert.True(SpinWait.SpinUntil(() => transport.Writes.Any(r => r[3] == 25), 1000));
+            var report = ProtocolTests.Status();
+            report[40] = 25;
+            for (var seconds = 1; seconds <= 5; seconds++)
+            {
+                transport.FeedAndWait(report, () => Interlocked.Exchange(ref ticks, TimeSpan.FromSeconds(seconds).Ticks));
+            }
+            Assert.Equal(new byte[] { 25, 100 }, transport.Writes.Select(r => r[3]));
+            var full = ProtocolTests.Status();
+            full[40] = 100;
+            worker.State.Heartbeat(TimeSpan.FromSeconds(5));
+            transport.FeedAndWait(full);
+            transport.FeedAndWait(full, () => Interlocked.Exchange(ref ticks, TimeSpan.FromSeconds(6).Ticks));
+            Assert.Equal(new byte[] { 25, 100 }, transport.Writes.Select(r => r[3]));
+            worker.State.Set(0, 25, TimeSpan.FromSeconds(6));
+            Assert.True(SpinWait.SpinUntil(() => transport.Writes.Count == 3, 1000));
+            Assert.Equal(25, transport.Writes.Last()[3]);
+        }
+        finally { worker.RequestStop(); worker.Join(); }
     }
 
     [Theory]

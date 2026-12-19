@@ -6,7 +6,7 @@ This is an experimental fork of [FanControl.NzxtHub 0.1.1 by Yi Min Yang](https:
 
 - [NZXT specifications](https://support.nzxt.com/hc/en-us/articles/50703726953755-H6-2026-Specs) list two 8-pin fan groups and a separate 4-pin channel. The two F360 RGB Reverse units each have three fans on a shared control. The rear F120 RGB is the third group.
 - [Vincenzo Puzone's liquidctl change](https://github.com/liquidctl/liquidctl/pull/929/files) adds the Lite USB ID to the existing five-slot Control Hub protocol without changing its fan packet format. The [author reported PWM operation with CoolerControl](https://github.com/liquidctl/liquidctl/pull/929). The proposal was closed without merging. That test covered the protocol. Windows and SignalRGB remain unverified.
-- The mapping of numbered slots to physical locations is unverified. The plugin keeps all five wire offsets, shows the connected ones at detection and preserves their original bit positions. A timeout leaves all slots visible for recovery. A sensor refresh repeats detection.
+- The mapping of numbered slots to physical locations is unverified. Discovery waits for three connected groups or a shared two-second deadline across devices. The plugin keeps all five wire offsets, shows the populated slots and preserves their original bit positions. If none are populated at the deadline, all five slots remain visible for recovery. A sensor refresh repeats detection.
 
 ## Further sources used by the upstream plugin
 
@@ -33,7 +33,7 @@ The plugin sets HidSharp's Exclusive option to false. It listens for 750 ms befo
 | Detect fans / enable hub fan reporting | `66 01` |
 | Set one port's duty | `62 01 MASK D1 D2 D3 D4 D5` |
 
-For zero-based port `i`, `MASK = 1 << i` and duty `Di` is written at offset `3 + i`. Other duty bytes are zero but their mask bits are clear, so those ports are not targeted. Duty is an integer percentage from 0 to 100. The plugin sends changes after a valid connected status. It suppresses repeats of a confirmed target and retries unchanged, unconfirmed targets at most once per second during normal operation.
+For zero-based port `i`, `MASK = 1 << i` and duty `Di` is written at offset `3 + i`. Other duty bytes are zero but their mask bits are clear, so those ports are not targeted. Duty is an integer percentage from 0 to 100. The plugin sends changes after a valid connected status. It suppresses writes to targets already confirmed by fresh telemetry, including the first target and a confirmed failsafe, and retries unchanged, unconfirmed targets at most once per second during normal operation.
 
 No firmware upload, flash, lighting or accessory-configuration commands are sent. Firmware/LED queries are unnecessary for fan control and omitted.
 
@@ -53,10 +53,24 @@ The liquidctl Control Hub test includes a captured **`67 01`** packet but rewrit
 
 No source inspected documents an automatic/BIOS hand-back command or a stored thermal curve for this hub. Reset and clean shutdown therefore use 100% on previously claimed ports. A software watchdog cannot protect against process termination, power loss or an unusable USB connection. The hub's own behavior in those scenarios must be checked on hardware. Autonomous recovery remains unverified.
 
-The timeouts are three seconds without valid reports and five seconds without a Fan Control heartbeat. A running worker tries to set previously managed, last-reported connected slots to 100%. During a USB error it closes its handle and retries after five seconds. It requires a fresh valid status before sending duty commands on each new connection.
+The timeouts are three seconds without valid reports and five seconds without a Fan Control heartbeat. A running worker tries to set previously managed, last-reported connected slots to 100%. After a heartbeat timeout the worker targets 100% for each previously managed slot until Fan Control sends a fresh duty target for that slot and the heartbeat is current. Reset attempts at most three successful 100% writes, spaced by at least one second, awaiting later telemetry confirmation of duty. After an additional second without confirmation it logs one warning and retains ownership for a final shutdown fallback or late confirmation. A later connected report confirming 100% completes the reset and releases ownership. Actual RPM and cooling still require a physical check.
+
+After previously populated telemetry, three seconds of continuous valid all-empty reports trigger a reconnect and fan detection recovery. A populated report clears the empty timer. USB errors, stale reports and sustained empty reports all use the five-second reconnect delay. The worker passively listens on each new handle, uses the documented fan initialization if needed, and requires a fresh connected status before sending duty commands. Empty slots are never targeted.
 
 ## Verification record
 
 - The upstream maintainer's working controller was the **regular** hub, USB ID 1E71:2022. Their result applies to that device.
-- This Lite build was compiled for x64 .NET Standard 2.0 using the official V284 references. Automated tests ran with V284 and [V289](https://github.com/Rem0o/FanControl.Releases/releases/tag/V289) plugin and HidSharp assemblies on Linux x64, with simulated USB reports. Tests include sparse slots, startup with and without existing telemetry, unrelated reports, speed changes, reset, stalled inputs, reconnect and close.
+- Beta.1 was compiled for x64 .NET Standard 2.0 using the official V284 references. Automated tests ran with V284 and [V289](https://github.com/Rem0o/FanControl.Releases/releases/tag/V289) plugin and HidSharp assemblies on Linux x64, with simulated USB reports. Tests include sparse slots, startup with and without existing telemetry, unrelated reports, speed changes, reset, stalled inputs, reconnect and close.
 - No physical Lite hub, Windows Fan Control process or SignalRGB session was available. Record the hub firmware, app versions, observed group mapping and whether RPM and lighting remain stable after startup, sleep and exit when testing on hardware.
+
+### Physical verification record (pending)
+
+| Check | Observation |
+| --- | --- |
+| Hub model, USB ID, firmware | Pending |
+| Windows, Fan Control, SignalRGB and plugin versions | Pending |
+| Actual slot numbers, physical fan groups, 100% and 70% RPM | Pending |
+| Fan Control starts first, SignalRGB Cooling disabled | Pending |
+| SignalRGB starts first, Cooling disabled | Pending |
+| Sleep/wake, heartbeat recovery and USB reconnect | Pending |
+| Reset confirmation, clean exit, remaining cooling and lighting | Pending |

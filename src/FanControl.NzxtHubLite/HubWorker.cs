@@ -78,6 +78,7 @@ internal sealed class HubWorker
     private void Run()
     {
         string? lastError = null;
+        var hasReportedFans = false;
         try
         {
             while (!stop.WaitOne(0))
@@ -94,6 +95,7 @@ internal sealed class HubWorker
                     var receivedStatus = false;
                     var needsDetection = true;
                     var loggedUnknownStatus = false;
+                    TimeSpan? emptySince = null;
                     // Read a complete HID report even when its advertised maximum
                     // is larger than the 64-byte fan-status payload.
                     var buffer = new byte[transport.InputReportLength];
@@ -104,12 +106,22 @@ internal sealed class HubWorker
                         if (length > 0 && State.Accept(buffer, length, now))
                         {
                             lastValid = now;
-                            if (State.ConnectedMask() != 0) needsDetection = false;
+                            if (State.ConnectedMask() != 0)
+                            {
+                                needsDetection = false;
+                                hasReportedFans = true;
+                                emptySince = null;
+                            }
+                            else if (hasReportedFans && !emptySince.HasValue)
+                                emptySince = now;
                             if (!receivedStatus)
                                 log("Received first valid fan status (" + length + " bytes).");
                             receivedStatus = true;
-                            if (lastError != null) log("NZXT Control Hub Lite connection recovered.");
-                            lastError = null;
+                            if (!hasReportedFans || !emptySince.HasValue)
+                            {
+                                if (lastError != null) log("NZXT Control Hub Lite connection recovered.");
+                                lastError = null;
+                            }
                         }
                         else if (length >= 2 && buffer[0] == 0x67 && !loggedUnknownStatus)
                         {
@@ -118,6 +130,10 @@ internal sealed class HubWorker
                             loggedUnknownStatus = true;
                         }
                         if (stop.WaitOne(0)) break;
+                        if (now - lastValid >= HubState.StaleAfter)
+                            throw new IOException("No valid NZXT fan status for 3 seconds; reconnecting.");
+                        if (emptySince.HasValue && now - emptySince.Value >= HubState.StaleAfter)
+                            throw new IOException("NZXT fan status has reported all slots empty for 3 seconds; reconnecting to detect fans again.");
                         if (needsDetection && now >= detectAt)
                         {
                             foreach (var report in Protocol.Initialize()) transport.Write(report);
@@ -126,8 +142,7 @@ internal sealed class HubWorker
                             needsDetection = false;
                         }
                         WritePending(transport, now);
-                        if (now - lastValid >= HubState.StaleAfter)
-                            throw new IOException("No valid NZXT fan status for 3 seconds; reconnecting.");
+                        foreach (var warning in State.DrainWarnings()) log(warning);
                         // Bound malformed-report floods as well as a fake transport
                         // that returns immediately; normal HID reads already wait.
                         stop.WaitOne(length > 0 ? 1 : 10);
@@ -152,6 +167,7 @@ internal sealed class HubWorker
                             try { transport.Write(Protocol.SetDuty(model, command.Port, 100)); }
                             catch (Exception error) { log("Could not set fan " + (command.Port + 1) + " to 100%: " + error.Message); }
                         }
+                        foreach (var warning in State.DrainWarnings()) log(warning);
                         try { transport.Dispose(); }
                         catch (Exception error) { log("USB dispose failed: " + error.Message); }
                     }
@@ -176,7 +192,7 @@ internal sealed class HubWorker
         foreach (var command in State.Pending(now))
         {
             transport.Write(Protocol.SetDuty(model, command.Port, command.Duty));
-            State.Sent(command, now);
+            State.Sent(command, clock());
         }
     }
 }

@@ -79,9 +79,13 @@ public sealed class NzxtHubLitePlugin : IPlugin2
             // to recover if the hub opens late or another app has it locked.
             var deadline = clock.Elapsed + TimeSpan.FromSeconds(2);
             foreach (var worker in workers) worker.Start();
+            // The H6 Lite has three fan groups, but any of the five wire slots
+            // may be populated. Let partial status settle within the budget.
+            foreach (var worker in workers)
+                worker.State.ConnectedMask(deadline - clock.Elapsed, expectedCount: 3);
             foreach (var worker in workers)
             {
-                int mask = worker.State.ConnectedMask(deadline - clock.Elapsed);
+                int mask = worker.State.ConnectedMask();
                 if (mask == 0)
                     Log("No active fans detected in 2 seconds. Showing all five slots until the next sensor refresh.");
                 for (var port = 0; port < worker.Model.PortCount; port++)
@@ -175,7 +179,7 @@ internal sealed class DutySensor : HubSensor, IPluginControlSensor2
 
     public void Set(float value)
     {
-        try { Worker.State.Set(Port, value); }
+        try { Worker.State.Set(Port, value, Clock()); }
         catch (ArgumentOutOfRangeException) { log("Ignored invalid duty for fan " + (Port + 1) + ": " + value); }
     }
 

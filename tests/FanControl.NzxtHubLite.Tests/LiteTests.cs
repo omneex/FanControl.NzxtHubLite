@@ -80,12 +80,15 @@ public sealed class LiteTests
     {
         internal readonly ConcurrentQueue<byte[]> Writes = new();
         internal readonly BlockingCollection<byte[]> Replies = new();
+        private int readCalls;
+        internal int ReadCalls => Volatile.Read(ref readCalls);
         public override int ReadTimeout { get; set; }
         public override int WriteTimeout { get; set; }
         public override void GetFeature(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         public override void SetFeature(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         public override int Read(byte[] buffer, int offset, int count)
         {
+            Interlocked.Increment(ref readCalls);
             if (!Replies.TryTake(out var reply, 20)) throw new TimeoutException();
             Array.Copy(reply, 0, buffer, offset, reply.Length);
             return reply.Length;
@@ -156,5 +159,62 @@ public sealed class LiteTests
         }
         finally { plugin.Close(); }
         Assert.DoesNotContain(stream.Writes, r => r[0] == 0x62);
+    }
+
+    [Fact]
+    public async Task HostWaitsForLateFanGroupsWithinDiscoveryBudget()
+    {
+        var host = new TestHost();
+        var plugin = new NzxtHubLitePlugin(host);
+        var device = new ProbeDevice();
+        using var stream = new TestStream(device);
+        device.Stream = stream;
+        var partial = ProtocolTests.Status();
+        Array.Clear(partial, 17, 4);
+        stream.Replies.Add(partial);
+        plugin.Discover(new[] { device });
+        var load = Task.Run(() => plugin.Load(host));
+        try
+        {
+            Assert.True(SpinWait.SpinUntil(() => stream.ReadCalls >= 2, 1000));
+            Assert.NotSame(load, await Task.WhenAny(load, Task.Delay(100)));
+            var full = ProtocolTests.Status();
+            full[17] = full[19] = 0;
+            stream.Replies.Add(full);
+            await load.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal(new float?[] { 1200, 900, 1500 }, host.FanSensors.Select(s => s.Value));
+            Assert.Equal(3, host.ControlSensors.Count);
+            Assert.EndsWith("/fan5/RPM", host.FanSensors[2].Id);
+            Assert.Empty(stream.Writes);
+        }
+        finally
+        {
+            await load;
+            plugin.Close();
+        }
+    }
+
+    [Fact]
+    public void HostKeepsPartialSparseMaskAtDiscoveryDeadline()
+    {
+        var host = new TestHost();
+        var plugin = new NzxtHubLitePlugin(host);
+        var device = new ProbeDevice();
+        using var stream = new TestStream(device);
+        device.Stream = stream;
+        var partial = ProtocolTests.Status();
+        Array.Clear(partial, 17, 3);
+        stream.Replies.Add(partial);
+        plugin.Discover(new[] { device });
+        try
+        {
+            plugin.Load(host);
+            Assert.Equal(2, host.ControlSensors.Count);
+            Assert.Equal(new float?[] { 1200, 1500 }, host.FanSensors.Select(s => s.Value));
+            Assert.EndsWith("/fan1/RPM", host.FanSensors[0].Id);
+            Assert.EndsWith("/fan5/RPM", host.FanSensors[1].Id);
+            Assert.Empty(stream.Writes);
+        }
+        finally { plugin.Close(); }
     }
 }

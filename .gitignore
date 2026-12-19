@@ -4,3 +4,6 @@ lib/
 dist/
 .DS_Store
 .env*
+.serena/
+.github/modernize/
+**/__pycache__/
